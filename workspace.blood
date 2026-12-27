@@ -1,0 +1,1 @@
+Workspace { members: [".", "node_modules/artery-workers/artery"] }

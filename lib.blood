@@ -1,0 +1,239 @@
+/// d1kit: small typed D1 repository kit for Blood + Cloudflare Workers (Artery).
+///
+/// Goals:
+/// - Keep SQL explicit (no query planner / no hidden lazy loading).
+/// - Centralize table/column names as typed constants.
+/// - Build common write statements (insert/update/delete) as SQL + Vec<artery.Value>.
+/// - Make tenant/scope-key filtering the easy path (common D1 footgun).
+/// - Reuse `@derive(artery.FromRow)` + `artery.Rows` for typed reads.
+///
+/// Not verified by the compiler:
+/// - SQL strings are assembled, not parsed/typechecked against a schema.
+/// - Column/table names must match the real D1/SQLite schema (or SQL aliases).
+/// - The Rust-like "model knows its columns" guarantee is convention + API shape, not reflection.
+namespace d1kit
+
+/// A SQL statement ready for `Db.run/query/rows`: SQL text plus bound params.
+pub struct Stmt {
+    pub sql: str
+    pub params: Vec<artery.Value>
+}
+
+/// A named table. Use as a constant: `pub const GAMES: Table = Table { name: "games" };`
+pub struct Table {
+    pub name: str
+}
+
+/// A named column. The type parameter documents the intended Rust/Blood type
+/// at the API site; values are still bound explicitly via typed constructors.
+/// Use as a constant: `pub const GAME_ID: Col<i64> = Col<i64> { table: "games", name: "id" };`
+pub struct Col<T> {
+    pub table: str
+    pub name: str
+}
+
+/// A column that belongs to a specific table (same as Col, but constructed via Table helpers).
+pub fn Table.col_i64(t: Table, name: str) -> Col<i64> {
+    Col<i64> { table: t.name.clone(), name: name.clone() }
+}
+
+pub fn Table.col_str(t: Table, name: str) -> Col<str> {
+    Col<str> { table: t.name.clone(), name: name.clone() }
+}
+
+pub fn Table.col_bool(t: Table, name: str) -> Col<bool> {
+    Col<bool> { table: t.name.clone(), name: name.clone() }
+}
+
+pub fn Table.col_bytes(t: Table, name: str) -> Col<Vec<u8>> {
+    Col<Vec<u8>> { table: t.name.clone(), name: name.clone() }
+}
+
+pub fn Table.col_opt_str(t: Table, name: str) -> Col<Option<str>> {
+    Col<Option<str>> { table: t.name.clone(), name: name.clone() }
+}
+
+pub fn Table.col_opt_i64(t: Table, name: str) -> Col<Option<i64>> {
+    Col<Option<i64>> { table: t.name.clone(), name: name.clone() }
+}
+
+/// Fully qualified `table.column` name (useful in explicit JOIN SQL).
+pub fn col_qualified<T>(c: Col<T>) -> str {
+    "${c.table}.${c.name}"
+}
+
+/// Unqualified column name (useful in INSERT/UPDATE/row aliases).
+pub fn col_name<T>(c: Col<T>) -> str {
+    c.name.clone()
+}
+
+/// A bound column value: column identity + encoded D1 value.
+/// Built by typed `bind_*` functions so the value type is checked at the call site.
+pub struct Binding {
+    pub column: str
+    pub value: artery.Value
+}
+
+pub fn bind_i64(col: Col<i64>, value: i64) -> Binding {
+    Binding { column: col.name.clone(), value: artery.Value.Int { value } }
+}
+
+pub fn bind_str(col: Col<str>, value: str) -> Binding {
+    Binding { column: col.name.clone(), value: artery.Value.Text { value: value.clone() } }
+}
+
+pub fn bind_bool(col: Col<bool>, value: bool) -> Binding {
+    let v: i64 = if value { 1 } else { 0 }
+    Binding { column: col.name.clone(), value: artery.Value.Int { value: v } }
+}
+
+pub fn bind_bytes(col: Col<Vec<u8>>, value: Vec<u8>) -> Binding {
+    Binding { column: col.name.clone(), value: artery.Value.Blob { value: value.clone() } }
+}
+
+pub fn bind_opt_str(col: Col<Option<str>>, value: Option<str>) -> Binding {
+    let v: artery.Value = match value {
+        .Some(s) => artery.Value.Text { value: s.clone() },
+        .None => artery.Value.Null,
+    }
+    Binding { column: col.name.clone(), value: v }
+}
+
+pub fn bind_opt_i64(col: Col<Option<i64>>, value: Option<i64>) -> Binding {
+    let v: artery.Value = match value {
+        .Some(n) => artery.Value.Int { value: n },
+        .None => artery.Value.Null,
+    }
+    Binding { column: col.name.clone(), value: v }
+}
+
+/// Bind a nullable text column to a concrete string (common case).
+pub fn bind_some_str(col: Col<Option<str>>, value: str) -> Binding {
+    Binding { column: col.name.clone(), value: artery.Value.Text { value: value.clone() } }
+}
+
+/// Bind a nullable column to NULL.
+pub fn bind_null_str(col: Col<Option<str>>) -> Binding {
+    Binding { column: col.name.clone(), value: artery.Value.Null }
+}
+
+pub fn bind_null_i64(col: Col<Option<i64>>) -> Binding {
+    Binding { column: col.name.clone(), value: artery.Value.Null }
+}
+
+/// A WHERE clause fragment plus its bound params.
+pub struct Where {
+    pub sql: str
+    pub params: Vec<artery.Value>
+}
+
+/// `col = ?`
+pub fn eq_i64(col: Col<i64>, value: i64) -> Where {
+    Where { sql: "${col.name} = ?", params: [artery.Value.Int { value }] }
+}
+
+pub fn eq_str(col: Col<str>, value: str) -> Where {
+    Where { sql: "${col.name} = ?", params: [artery.Value.Text { value: value.clone() }] }
+}
+
+pub fn is_null<T>(col: Col<Option<T>>) -> Where {
+    Where { sql: "${col.name} IS NULL", params: [] }
+}
+
+/// Combine clauses with AND (all must be present).
+pub fn and_all(move clauses: Vec<Where>) -> Where {
+    let parts: Vec<str> = []
+    let params: Vec<artery.Value> = []
+    for c in clauses {
+        parts.push(c.sql.clone())
+        for p in c.params { params.push(p.clone()) }
+    }
+    Where { sql: std.text.join(parts, " AND "), params }
+}
+
+/// Build an INSERT statement. Column names/order come from bindings.
+pub fn insert(table: Table, move values: Vec<Binding>) -> Stmt {
+    let cols: Vec<str> = []
+    let holes: Vec<str> = []
+    let params: Vec<artery.Value> = []
+    for b in values {
+        cols.push(b.column.clone())
+        holes.push("?")
+        params.push(b.value.clone())
+    }
+    let sql: str = "INSERT INTO ${table.name} (${std.text.join(cols, ", ")}) VALUES (${std.text.join(holes, ", ")})"
+    Stmt { sql, params }
+}
+
+/// Build an `INSERT OR IGNORE` statement.
+pub fn insert_or_ignore(table: Table, move values: Vec<Binding>) -> Stmt {
+    let cols: Vec<str> = []
+    let holes: Vec<str> = []
+    let params: Vec<artery.Value> = []
+    for b in values {
+        cols.push(b.column.clone())
+        holes.push("?")
+        params.push(b.value.clone())
+    }
+    let sql: str = "INSERT OR IGNORE INTO ${table.name} (${std.text.join(cols, ", ")}) VALUES (${std.text.join(holes, ", ")})"
+    Stmt { sql, params }
+}
+
+/// Build an UPDATE statement. `where` is required (no accidental whole-table update).
+pub fn update(table: Table, move values: Vec<Binding>, move where: Where) -> Stmt {
+    let sets: Vec<str> = []
+    let params: Vec<artery.Value> = []
+    for b in values {
+        sets.push("${b.column} = ?")
+        params.push(b.value.clone())
+    }
+    for p in where.params { params.push(p.clone()) }
+    let sql: str = "UPDATE ${table.name} SET ${std.text.join(sets, ", ")} WHERE ${where.sql}"
+    Stmt { sql, params }
+}
+
+/// Build a DELETE statement. `where` is required.
+pub fn delete(table: Table, move where: Where) -> Stmt {
+    let sql: str = "DELETE FROM ${table.name} WHERE ${where.sql}"
+    Stmt { sql, params: where.params }
+}
+
+/// Build a scoped SELECT listing selected columns.
+/// `select_sql` is explicit SQL for the selected columns/aliases (e.g. "id, name" or "g.id AS game_id").
+/// This keeps joins/aggregates explicit while still centralizing the WHERE params.
+pub fn select_where(table: Table, select_sql: str, move where: Where) -> Stmt {
+    let sql: str = "SELECT $select_sql FROM ${table.name} WHERE ${where.sql}"
+    Stmt { sql, params: where.params }
+}
+
+/// Build a scoped SELECT with trailing SQL (ORDER BY/LIMIT/etc), kept explicit.
+pub fn select_where_suffix(table: Table, select_sql: str, move where: Where, suffix_sql: str) -> Stmt {
+    let sql: str = "SELECT $select_sql FROM ${table.name} WHERE ${where.sql} $suffix_sql"
+    Stmt { sql, params: where.params }
+}
+
+/// Tenant-scoped select by id: WHERE scope_col = ? AND id_col = ?.
+/// `scope_col` is the tenant/owner key (e.g. account_id, org_id, workspace_id).
+/// The safe path requires the scope key.
+pub fn select_by_id_scoped(table: Table, select_sql: str, scope_col: Col<i64>, scope: i64, id_col: Col<i64>, id: i64) -> Stmt {
+    let where: Where = and_all([eq_i64(scope_col, scope), eq_i64(id_col, id)])
+    select_where(table, select_sql, where)
+}
+
+/// Tenant-scoped list with suffix (ORDER BY/LIMIT/etc), scope key required.
+pub fn list_scoped(table: Table, select_sql: str, scope_col: Col<i64>, scope: i64, suffix_sql: str) -> Stmt {
+    let where: Where = eq_i64(scope_col, scope)
+    select_where_suffix(table, select_sql, where, suffix_sql)
+}
+
+/// Update by id, scoped by tenant key (scope key required).
+pub fn update_by_id_scoped(table: Table, scope_col: Col<i64>, scope: i64, id_col: Col<i64>, id: i64, move values: Vec<Binding>) -> Stmt {
+    let where: Where = and_all(move [eq_i64(scope_col, scope), eq_i64(id_col, id)])
+    update(table, move values, move where)
+}
+
+/// Delete by id, scoped by tenant key (scope key required).
+pub fn delete_by_id_scoped(table: Table, scope_col: Col<i64>, scope: i64, id_col: Col<i64>, id: i64) -> Stmt {
+    let where: Where = and_all(move [eq_i64(scope_col, scope), eq_i64(id_col, id)])
+    delete(table, move where)
+}

@@ -1,0 +1,134 @@
+namespace d1kit
+
+@derive(artery.D1) @artery.binding("DB")
+pub service Db {
+    fn query(sql: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError };
+    fn rows(sql: str, params: Vec<artery.Value>) -> artery.Rows fails { artery.BindingError };
+    fn run(sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };
+}
+
+// --- Example schema (tiny) ---------------------------------------------------
+// Intended usage: table/column constants + FromRow structs for reads.
+// Schema is hand-written (no migration generator).
+
+pub const POSTS: Table = Table { name: "posts" }
+pub const POST_ID: Col<i64> = Col<i64> { table: "posts", name: "id" }
+pub const POST_ACCOUNT_ID: Col<i64> = Col<i64> { table: "posts", name: "account_id" }
+pub const POST_TITLE: Col<str> = Col<str> { table: "posts", name: "title" }
+
+pub const COMMENTS: Table = Table { name: "comments" }
+pub const COMMENT_ID: Col<i64> = Col<i64> { table: "comments", name: "id" }
+pub const COMMENT_ACCOUNT_ID: Col<i64> = Col<i64> { table: "comments", name: "account_id" }
+pub const COMMENT_POST_ID: Col<i64> = Col<i64> { table: "comments", name: "post_id" }
+pub const COMMENT_BODY: Col<Option<str>> = Col<Option<str>> { table: "comments", name: "body" }
+
+/// Read model. Field names must match selected column names/aliases.
+@derive(artery.FromRow)
+pub struct PostRow {
+    id: i64
+    title: str
+}
+
+/// Read model for a scoped projection.
+@derive(artery.FromRow)
+pub struct CommentRow {
+    id: i64
+    post_id: i64
+    body: Option<str>
+}
+
+test "insert builds explicit sql and params" {
+    let stmt: Stmt = insert(POSTS, [
+        bind_i64(POST_ACCOUNT_ID, 7),
+        bind_str(POST_TITLE, "Hello"),
+    ])
+    assert stmt.sql == "INSERT INTO posts (account_id, title) VALUES (?, ?)"
+    assert stmt.params.len() == 2
+    assert stmt.params[0] == artery.Value.Int { value: 7 }
+    assert stmt.params[1] == artery.Value.Text { value: "Hello" }
+}
+
+test "insert_or_ignore and update/delete build expected sql" {
+    let ins: Stmt = insert_or_ignore(POSTS, [bind_i64(POST_ACCOUNT_ID, 7), bind_str(POST_TITLE, "Hello")])
+    assert ins.sql == "INSERT OR IGNORE INTO posts (account_id, title) VALUES (?, ?)"
+
+    let up: Stmt = update(POSTS, [bind_str(POST_TITLE, "Hello, world")], eq_i64(POST_ID, 42))
+    assert up.sql == "UPDATE posts SET title = ? WHERE id = ?"
+    assert up.params[0] == artery.Value.Text { value: "Hello, world" }
+    assert up.params[1] == artery.Value.Int { value: 42 }
+
+    let del: Stmt = delete(POSTS, eq_i64(POST_ID, 42))
+    assert del.sql == "DELETE FROM posts WHERE id = ?"
+    assert del.params[0] == artery.Value.Int { value: 42 }
+}
+
+test "scoped helpers force tenant key into where clause" {
+    let by_id: Stmt = select_by_id_scoped(POSTS, "id, title", POST_ACCOUNT_ID, 7, POST_ID, 42)
+    assert by_id.sql == "SELECT id, title FROM posts WHERE account_id = ? AND id = ?"
+    assert by_id.params[0] == artery.Value.Int { value: 7 }
+    assert by_id.params[1] == artery.Value.Int { value: 42 }
+
+    let list: Stmt = list_scoped(POSTS, "id, title", POST_ACCOUNT_ID, 7, "ORDER BY title COLLATE NOCASE")
+    assert list.sql == "SELECT id, title FROM posts WHERE account_id = ? ORDER BY title COLLATE NOCASE"
+    assert list.params.len() == 1
+    assert list.params[0] == artery.Value.Int { value: 7 }
+
+    let up: Stmt = update_by_id_scoped(POSTS, POST_ACCOUNT_ID, 7, POST_ID, 42, [bind_str(POST_TITLE, "Updated")])
+    assert up.sql == "UPDATE posts SET title = ? WHERE account_id = ? AND id = ?"
+    assert up.params[0] == artery.Value.Text { value: "Updated" }
+    assert up.params[1] == artery.Value.Int { value: 7 }
+    assert up.params[2] == artery.Value.Int { value: 42 }
+}
+
+test "d1 memory round trip verifies exact sql and typed rows" {
+    provide { artery.Testing, Db.Memory } {
+        // canned answer for the scoped select
+        artery.D1Control.answer(
+            "SELECT id, title FROM posts WHERE account_id = ? AND id = ?",
+            [artery.Row.of(["id", "title"], [artery.Value.Int { value: 42 }, artery.Value.Text { value: "Hello" }])],
+        )
+
+        let ins: Stmt = insert(POSTS, [bind_i64(POST_ACCOUNT_ID, 7), bind_str(POST_TITLE, "Hello")])
+        let _ = Db.run(ins.sql, ins.params)?
+
+        let sel: Stmt = select_by_id_scoped(POSTS, "id, title", POST_ACCOUNT_ID, 7, POST_ID, 42)
+        let got: Option<PostRow> = Db.rows(sel.sql, sel.params)?.first()?
+        assert got is .Some(PostRow { id: 42, title: "Hello" })
+
+        let up: Stmt = update_by_id_scoped(POSTS, POST_ACCOUNT_ID, 7, POST_ID, 42, [bind_str(POST_TITLE, "Hello, world")])
+        let _ = Db.run(up.sql, up.params)?
+
+        let log: Vec<str> = artery.D1Control.log()
+        assert log.contains("INSERT INTO posts (account_id, title) VALUES (?, ?) [7, \"Hello\"]")
+        assert log.contains("SELECT id, title FROM posts WHERE account_id = ? AND id = ? [7, 42]")
+        assert log.contains("UPDATE posts SET title = ? WHERE account_id = ? AND id = ? [\"Hello, world\", 7, 42]")
+    }
+}
+
+test "null bindings and option reads work" {
+    provide { artery.Testing, Db.Memory } {
+        let ins: Stmt = insert(COMMENTS, [
+            bind_i64(COMMENT_ACCOUNT_ID, 7),
+            bind_i64(COMMENT_POST_ID, 42),
+            bind_null_str(COMMENT_BODY),
+        ])
+        assert ins.sql == "INSERT INTO comments (account_id, post_id, body) VALUES (?, ?, ?)"
+        assert ins.params[2] == artery.Value.Null
+
+        artery.D1Control.answer(
+            "SELECT id, post_id, body FROM comments WHERE account_id = ? ORDER BY id",
+            [
+                artery.Row.of(["id", "post_id", "body"], [artery.Value.Int { value: 1 }, artery.Value.Int { value: 42 }, artery.Value.Null]),
+                artery.Row.of(["id", "post_id", "body"], [artery.Value.Int { value: 2 }, artery.Value.Int { value: 42 }, artery.Value.Text { value: "first!" }]),
+            ],
+        )
+        let q: Stmt = list_scoped(COMMENTS, "id, post_id, body", COMMENT_ACCOUNT_ID, 7, "ORDER BY id")
+        let rows: Vec<CommentRow> = Db.rows(q.sql, q.params)?.all()?
+        assert rows.len() == 2
+        assert rows[0].body is .None
+        match rows[1].body {
+            .Some(n) => assert n == "first!",
+            .None => assert false,
+        }
+    }
+}

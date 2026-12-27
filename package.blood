@@ -1,0 +1,6 @@
+/// d1kit: tiny typed D1 repository helpers for Blood + Cloudflare Workers (Artery).
+/// Not a full ORM: SQL stays explicit; helpers reduce stringly-typed table/column/param plumbing.
+Package {
+    name: "d1kit"
+    deps: [Dep { name: "artery" }]
+}

@@ -1,0 +1,32 @@
+{
+  "name": "d1kit",
+  "version": "0.1.0",
+  "description": "Small typed D1 repository kit for Blood + Cloudflare Workers (Artery). Explicit SQL, typed bindings, and tenant-scoped helpers.",
+  "keywords": [
+    "blood",
+    "cloudflare",
+    "workers",
+    "cloudflare-workers",
+    "d1",
+    "sqlite",
+    "artery",
+    "orm",
+    "database"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "package.blood",
+    "lib.blood",
+    "migrations/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "blood test",
+    "check": "blood check"
+  },
+  "devDependencies": {
+    "artery-workers": "^0.3.0"
+  }
+}
