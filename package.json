@@ -13,6 +13,14 @@
     "orm",
     "database"
   ],
+  "homepage": "https://github.com/pholy/d1kit#readme",
+  "bugs": {
+    "url": "https://github.com/pholy/d1kit/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pholy/d1kit.git"
+  },
   "license": "MIT",
   "type": "module",
   "files": [
